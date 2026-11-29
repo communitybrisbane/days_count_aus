@@ -19,10 +19,13 @@ service cloud.firestore {
     // ═══════════════════════════════════════════
     match /users/{userId} {
       allow read: if isAuth();
-      // Profile must start with zeroed progression (XP is server-authoritative)
+      // Profile must start with zeroed progression (XP is server-authoritative).
+      // isPro / restricted are server-managed and cannot be self-assigned.
       allow create: if isOwner(userId)
                      && request.resource.data.totalXP == 0
-                     && request.resource.data.currentStreak == 0;
+                     && request.resource.data.currentStreak == 0
+                     && request.resource.data.get('isPro', false) == false
+                     && !('restricted' in request.resource.data);
       allow delete: if isOwner(userId);
 
       // Own update: whitelist safe fields only.
@@ -96,39 +99,40 @@ service cloud.firestore {
                         && request.resource.data.content.size() <= 500)
                      );
 
-      // Update by anyone: likeCount changes (public active posts)
+      // Update likeCount: only together with creating / deleting the caller's
+      // own like document in the same batch. reportCount is server-only
+      // (checkReportThreshold Cloud Function).
       allow update: if isAuth()
-                     && resource.data.visibility == 'public'
                      && changed().hasOnly(['likeCount'])
-                     && (request.resource.data.likeCount == resource.data.likeCount + 1
-                         || request.resource.data.likeCount == resource.data.likeCount - 1);
-
-      // Update by others: reportCount changes (public active posts only)
-      allow update: if isAuth()
-                     && resource.data.userId != request.auth.uid
-                     && resource.data.visibility == 'public'
                      && (
-                       // Case 1: increment reportCount only
-                       (changed().hasOnly(['reportCount'])
-                        && request.resource.data.reportCount == resource.data.reportCount + 1)
+                       (request.resource.data.likeCount == resource.data.likeCount + 1
+                        && resource.data.visibility == 'public'
+                        && resource.data.status == 'active'
+                        && !exists(/databases/$(database)/documents/posts/$(postId)/likes/$(request.auth.uid))
+                        && existsAfter(/databases/$(database)/documents/posts/$(postId)/likes/$(request.auth.uid)))
                        ||
-                       // Case 2: increment reportCount + auto-hide when reaching threshold
-                       (changed().hasOnly(['reportCount', 'status'])
-                        && request.resource.data.reportCount == resource.data.reportCount + 1
-                        && request.resource.data.reportCount >= 3
-                        && request.resource.data.status == 'hidden')
+                       (request.resource.data.likeCount == resource.data.likeCount - 1
+                        && exists(/databases/$(database)/documents/posts/$(postId)/likes/$(request.auth.uid))
+                        && !existsAfter(/databases/$(database)/documents/posts/$(postId)/likes/$(request.auth.uid)))
                      );
 
       allow delete: if isAuth() && resource.data.userId == request.auth.uid;
 
-      // Likes subcollection (only on public active posts)
+      // Likes subcollection (only on public active posts).
+      // Creating / deleting a like must move likeCount in the same batch.
       match /likes/{likeId} {
         allow read: if isAuth();
         allow create: if isAuth() && request.auth.uid == likeId
                        && resource == null
+                       && request.resource.data.userId == request.auth.uid
                        && get(/databases/$(database)/documents/posts/$(postId)).data.visibility == 'public'
-                       && get(/databases/$(database)/documents/posts/$(postId)).data.status == 'active';
-        allow delete: if isAuth() && request.auth.uid == likeId;
+                       && get(/databases/$(database)/documents/posts/$(postId)).data.status == 'active'
+                       && getAfter(/databases/$(database)/documents/posts/$(postId)).data.likeCount
+                          == get(/databases/$(database)/documents/posts/$(postId)).data.likeCount + 1;
+        allow delete: if isAuth() && request.auth.uid == likeId
+                       && (!existsAfter(/databases/$(database)/documents/posts/$(postId))
+                           || getAfter(/databases/$(database)/documents/posts/$(postId)).data.likeCount
+                              == get(/databases/$(database)/documents/posts/$(postId)).data.likeCount - 1);
       }
 
       // Post reports subcollection (prevent duplicate reports per user)
@@ -136,7 +140,10 @@ service cloud.firestore {
         allow read: if isAuth() && request.auth.uid == reporterId;
         allow create: if isAuth()
                        && request.auth.uid == reporterId
-                       && resource == null;
+                       && resource == null
+                       && get(/databases/$(database)/documents/posts/$(postId)).data.userId != request.auth.uid
+                       && get(/databases/$(database)/documents/posts/$(postId)).data.visibility == 'public'
+                       && get(/databases/$(database)/documents/posts/$(postId)).data.status == 'active';
       }
     }
 
@@ -144,6 +151,13 @@ service cloud.firestore {
     // Groups
     // ═══════════════════════════════════════════
     match /groups/{groupId} {
+      // Exactly one existing member is removed and nothing is added
+      function removesOneMember() {
+        return request.resource.data.memberCount == resource.data.memberCount - 1
+               && request.resource.data.memberIds.size() == resource.data.memberIds.size() - 1
+               && resource.data.memberIds.hasAll(request.resource.data.memberIds);
+      }
+
       // Read: only open groups (closed groups hidden from listing)
       // Members and creators can still read their closed groups
       allow read: if isAuth()
@@ -168,48 +182,45 @@ service cloud.firestore {
                      && resource.data.creatorId == request.auth.uid
                      && changed().hasOnly(['goal', 'iconUrl', 'isClosed', 'joinType']);
 
-      // Update by leader: kick a member (memberIds remove + memberCount decrement + kickedUserIds add)
+      // Update by leader: remove exactly one member (kick, or leader leaving),
+      // optionally closing the group at the same time
       allow update: if isAuth()
                      && resource.data.creatorId == request.auth.uid
-                     && changed().hasOnly(['memberIds', 'memberCount', 'kickedUserIds'])
-                     && request.resource.data.memberCount == resource.data.memberCount - 1
-                     && request.resource.data.memberIds.size() == resource.data.memberIds.size() - 1;
+                     && changed().hasOnly(['memberIds', 'memberCount', 'kickedUserIds', 'isClosed'])
+                     && removesOneMember()
+                     && (!changed().hasAny(['isClosed']) || request.resource.data.isClosed == true);
 
-      // Update by leader: kick + close (when last member is kicked)
-      allow update: if isAuth()
-                     && resource.data.creatorId == request.auth.uid
-                     && changed().hasOnly(['memberIds', 'memberCount', 'isClosed'])
-                     && request.resource.data.memberCount == resource.data.memberCount - 1;
-
-      // Join: add self to memberIds, increment memberCount
+      // Join: append only self to memberIds, increment memberCount
       // Mode groups (isOfficial && no iconUrl) have no cap; all others max 12
       // Kicked users cannot rejoin
       allow update: if isAuth()
+                     && resource.data.isClosed == false
                      && !(request.auth.uid in resource.data.memberIds)
                      && request.auth.uid in request.resource.data.memberIds
                      && changed().hasOnly(['memberIds', 'memberCount'])
                      && request.resource.data.memberCount == resource.data.memberCount + 1
                      && request.resource.data.memberIds.size() == resource.data.memberIds.size() + 1
+                     && request.resource.data.memberIds.hasAll(resource.data.memberIds)
                      && ((resource.data.isOfficial == true && (!('iconUrl' in resource.data) || resource.data.iconUrl == ''))
                          || resource.data.memberCount < 12)
                      && (!('kickedUserIds' in resource.data) || !(request.auth.uid in resource.data.kickedUserIds));
 
-      // Leave (non-leader): remove self from memberIds, decrement memberCount
+      // Leave (non-leader): remove only self from memberIds
       allow update: if isAuth()
                      && resource.data.creatorId != request.auth.uid
                      && request.auth.uid in resource.data.memberIds
                      && !(request.auth.uid in request.resource.data.memberIds)
                      && changed().hasOnly(['memberIds', 'memberCount'])
-                     && request.resource.data.memberCount == resource.data.memberCount - 1
-                     && request.resource.data.memberIds.size() == resource.data.memberIds.size() - 1;
+                     && removesOneMember();
 
-      // Leave (non-leader) + auto-close when group becomes empty
+      // Leave (non-leader) + auto-close, only when the group becomes empty
       allow update: if isAuth()
                      && resource.data.creatorId != request.auth.uid
                      && request.auth.uid in resource.data.memberIds
                      && !(request.auth.uid in request.resource.data.memberIds)
                      && changed().hasOnly(['memberIds', 'memberCount', 'isClosed'])
-                     && request.resource.data.memberCount == resource.data.memberCount - 1
+                     && removesOneMember()
+                     && request.resource.data.memberIds.size() == 0
                      && request.resource.data.isClosed == true;
 
       // Leader leave: close the group
@@ -219,7 +230,7 @@ service cloud.firestore {
                      && changed().hasOnly(['isClosed'])
                      && request.resource.data.isClosed == true;
 
-      // Leader transfer: change creatorId + remove self from memberIds
+      // Leader transfer: change creatorId + remove only self from memberIds
       allow update: if isAuth()
                      && resource.data.creatorId == request.auth.uid
                      && request.auth.uid in resource.data.memberIds
@@ -227,7 +238,7 @@ service cloud.firestore {
                      && request.resource.data.creatorId in resource.data.memberIds
                      && request.resource.data.creatorId != request.auth.uid
                      && changed().hasOnly(['creatorId', 'memberIds', 'memberCount'])
-                     && request.resource.data.memberCount == resource.data.memberCount - 1;
+                     && removesOneMember();
 
       // Member sends message: update lastMessageAt/Text/By
       allow update: if isAuth()
@@ -241,6 +252,17 @@ service cloud.firestore {
         allow write: if isOwner(userId);
       }
 
+      // System messages are written by the client: allow only the fixed texts.
+      // join / leave must carry the caller's own name; kick / disband are leader-only.
+      function isAllowedSystemMessage(text) {
+        let name = get(/databases/$(database)/documents/users/$(request.auth.uid)).data.displayName;
+        let isLeader = get(/databases/$(database)/documents/groups/$(groupId)).data.creatorId == request.auth.uid;
+        return text == name + ' joined the group'
+               || text == name + ' left the group'
+               || (isLeader && (text.matches('.* was removed from the group')
+                                || text == 'The leader has left — this group is now closed'));
+      }
+
       // Messages subcollection
       match /messages/{messageId} {
         allow read: if isAuth()
@@ -248,7 +270,8 @@ service cloud.firestore {
         allow create: if isAuth()
                       && request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.memberIds
                       && (request.resource.data.senderId == request.auth.uid
-                          || request.resource.data.senderId == 'system')
+                          || (request.resource.data.senderId == 'system'
+                              && isAllowedSystemMessage(request.resource.data.text)))
                       && request.resource.data.text is string
                       && request.resource.data.text.size() >= 1
                       && request.resource.data.text.size() <= 100

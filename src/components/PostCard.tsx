@@ -7,15 +7,14 @@ import {
   doc,
   getDoc,
   getDocs,
-  setDoc,
   deleteDoc,
-  updateDoc,
   increment,
   Timestamp,
   collection,
   query,
   orderBy,
   limit,
+  writeBatch,
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/contexts/AuthContext";
@@ -183,8 +182,11 @@ function PostCard({ post, onDelete, showActions = true, listRounded, compact = f
       setRecentLikers((prev) => prev.filter((l) => l.uid !== user.uid));
       setLikers((prev) => prev.filter((l) => l.uid !== user.uid));
       try {
-        await deleteDoc(likeRef);
-        await updateDoc(doc(db, "posts", post.id), { likeCount: increment(-1) });
+        // Rules require the like doc and likeCount to change in one batch
+        const batch = writeBatch(db);
+        batch.delete(likeRef);
+        batch.update(doc(db, "posts", post.id), { likeCount: increment(-1) });
+        await batch.commit();
       } catch {
         // Revert on failure
         setLiked(true);
@@ -198,8 +200,10 @@ function PostCard({ post, onDelete, showActions = true, listRounded, compact = f
       setRecentLikers((prev) => [{ uid: user.uid, photoURL: profile.photoURL || "" }, ...prev.filter((l) => l.uid !== user.uid)].slice(0, 3));
       setLikers((prev) => [{ uid: user.uid, displayName: profile.displayName || "You", photoURL: profile.photoURL || "" }, ...prev.filter((l) => l.uid !== user.uid)]);
       try {
-        await setDoc(likeRef, { userId: user.uid, createdAt: Timestamp.now() });
-        await updateDoc(doc(db, "posts", post.id), { likeCount: increment(1) });
+        const batch = writeBatch(db);
+        batch.set(likeRef, { userId: user.uid, createdAt: Timestamp.now() });
+        batch.update(doc(db, "posts", post.id), { likeCount: increment(1) });
+        await batch.commit();
         // Sender + receiver XP are granted server-side (onLikeCreated) with daily caps.
         // Patch local state optimistically so quota UI stays responsive.
         if (!isOwnPost && hasXPQuota) {

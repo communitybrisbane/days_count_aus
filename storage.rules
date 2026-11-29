@@ -25,12 +25,14 @@ service firebase.storage {
                     && request.resource.contentType == 'image/jpeg';
     }
 
-    // ─── Group icons: authenticated users upload, anyone reads ───
+    // ─── Group icons: only the group leader uploads, authenticated users read ───
     match /groups/{groupId}/{fileName} {
       allow read: if isVerified();
       allow write: if isVerified()
+                    && fileName == 'icon.jpg'
                     && request.resource.size < 2 * 1024 * 1024
-                    && request.resource.contentType == 'image/jpeg';
+                    && request.resource.contentType == 'image/jpeg'
+                    && firestore.get(/databases/(default)/documents/groups/$(groupId)).data.creatorId == request.auth.uid;
     }
 
     // ─── Report evidence: uploader can read (for getDownloadURL), authenticated upload ───

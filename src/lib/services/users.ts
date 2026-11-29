@@ -112,20 +112,25 @@ export async function deleteAccount(user: User): Promise<void> {
   } catch {}
 
   // 5. Delete likes this user left on OTHER people's posts + fix likeCount
-  // Each like costs 2 batch ops (delete + likeCount update), so page by 250 to stay under the 500-op batch limit
+  // Rules check each like against its post, so commit one like per batch
   try {
     let hasMoreLikes = true;
     while (hasMoreLikes) {
       const likesQ = query(collectionGroup(db, "likes"), where("userId", "==", uid), limit(250));
       const likesSnap = await getDocs(likesQ);
       if (likesSnap.docs.length === 0) break;
-      const likesBatch = writeBatch(db);
-      likesSnap.docs.forEach((d) => {
-        likesBatch.delete(d.ref);
+      for (const d of likesSnap.docs) {
+        const likeBatch = writeBatch(db);
+        likeBatch.delete(d.ref);
         const postRef = d.ref.parent.parent;
-        if (postRef) likesBatch.update(postRef, { likeCount: increment(-1) });
-      });
-      await likesBatch.commit();
+        if (postRef) likeBatch.update(postRef, { likeCount: increment(-1) });
+        try {
+          await likeBatch.commit();
+        } catch {
+          // Post already deleted — remove the orphaned like on its own
+          await deleteDoc(d.ref);
+        }
+      }
       hasMoreLikes = likesSnap.docs.length === 250;
     }
   } catch (e) {
