@@ -13,7 +13,6 @@ import {
   setDoc,
   serverTimestamp,
   Timestamp,
-  increment,
   arrayUnion,
 } from "firebase/firestore";
 import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
@@ -218,12 +217,6 @@ export async function reportPost(
   await setDoc(reportRef, {
     reason,
     createdAt: serverTimestamp(),
-  });
-
-  // Increment reportCount on the post
-  const postRef = doc(db, "posts", postId);
-  await updateDoc(postRef, {
-    reportCount: increment(1),
   });
 
   // Add postId to reporter's reportedPosts for client-side hiding

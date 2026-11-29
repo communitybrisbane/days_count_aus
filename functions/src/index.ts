@@ -178,6 +178,9 @@ export const checkReportThreshold = onDocumentCreated(
       }
     }
 
+    // reportCount is server-only (clients cannot write it)
+    await postRef.update({ reportCount });
+
     // Already restricted
     if (data.status === "hidden" || data.reportRestricted === true) return;
 
@@ -188,7 +191,6 @@ export const checkReportThreshold = onDocumentCreated(
       await postRef.update({
         visibility: "private",
         reportRestricted: true,
-        reportCount,
       });
 
       await db.collection("moderation_logs").add({
